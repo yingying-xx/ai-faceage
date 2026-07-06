@@ -9,7 +9,8 @@ export async function onRequestPost(context) {
 
   try {
     const body = await request.json();
-    const { imageBase64, realAge } = body;
+    const { imageBase64 } = body;
+    const mode = body.mode || "full"; // "age" | "detail" | "full"
 
     if (!imageBase64) {
       return new Response(JSON.stringify({ success: false, error: "缺少图片" }), {
@@ -18,9 +19,9 @@ export async function onRequestPost(context) {
       });
     }
 
-    // 生成图片 hash 作为缓存 key
+    // 生成图片 hash 作为缓存 key（不同 mode 分开缓存）
     const imgHash = await hashImage(imageBase64);
-    const cacheKey = `analyze_${imgHash}_${realAge || 0}`;
+    const cacheKey = `analyze_${mode}_${imgHash}`;
 
     // 查缓存
     if (env.USER_DATA) {
@@ -33,36 +34,44 @@ export async function onRequestPost(context) {
       }
     }
 
-    const prompt = `你是一位专业但说话风格亲切俏皮的肌肤分析师。请仔细观察这张人脸照片，完成以下分析。
-
-用户真实年龄：${realAge || "未知"}岁
-
-请严格按以下 JSON 格式回复，不要输出其他内容：
-{
-  "skinAge": 数字,
-  "totalScore": 数字(0-100分),
-  "summary": "一句话总结，俏皮风格",
-  "dimensions": [
-    {"name": "年轻度", "score": 0-10, "detail": "一句话"},
-    {"name": "光滑度", "score": 0-10, "detail": "一句话"},
-    {"name": "紧致度", "score": 0-10, "detail": "一句话"},
-    {"name": "匀净度", "score": 0-10, "detail": "一句话"},
-    {"name": "健康度", "score": 0-10, "detail": "一句话"}
-  ],
-  "areas": [
-    {"name": "眼周", "status": "good/warn/bad", "level": "无/轻度/中度/重度", "detail": "两句话详细分析+护理建议"},
-    {"name": "毛孔", "status": "good/warn/bad", "level": "无/轻度/中度/重度", "detail": "两句话详细分析+护理建议"},
-    {"name": "法令纹", "status": "good/warn/bad", "level": "无/轻度/中度/重度", "detail": "两句话详细分析+护理建议"},
-    {"name": "肤色", "status": "good/warn/bad", "level": "无/轻度/中度/重度", "detail": "两句话详细分析+护理建议"},
-    {"name": "出油", "status": "good/warn/bad", "level": "无/轻度/中度/重度", "detail": "两句话详细分析+护理建议"}
-  ]
-}
-
-点评要求：
-- 语气亲切可爱，像闺蜜聊天，可以用emoji和颜文字
-- 但要有专业依据，不能乱说
-- detail里除了分析还要给出具体护理/改善建议
-- 如果用户年轻且状态好，多夸；如果有问题，委婉但诚实地指出`;
+    let prompt;
+    let maxTokens;
+    if (mode === "age") {
+      // 极短 prompt，快速返回颜龄
+      prompt = `基于照片面部特征客观判断颜龄（不知道真实年龄，不向任何方向偏斜，16-70 岁范围）。仅输出 JSON：
+{"skinAge":数字,"totalScore":0-100,"summary":"一句话总结，俴皮风格，不提真实年龄"}`;
+      maxTokens = 200;
+    } else if (mode === "detail") {
+      // 仅详细分析，不输出颜龄与推荐
+      prompt = `基于照片给出肌肤五维评分和 5 部位问题分析。仅输出 JSON：
+{"dimensions":[
+{"name":"年轻度","score":0-10,"detail":"一句话"},
+{"name":"光滑度","score":0-10,"detail":"一句话"},
+{"name":"紧致度","score":0-10,"detail":"一句话"},
+{"name":"匀净度","score":0-10,"detail":"一句话"},
+{"name":"健康度","score":0-10,"detail":"一句话"}
+],"areas":[
+{"name":"眼周","status":"good/warn/bad","level":"无/轻度/中度/重度","detail":"一句分析加一句建议"},
+{"name":"毛孔","status":"good/warn/bad","level":"无/轻度/中度/重度","detail":"一句分析加一句建议"},
+{"name":"法令纹","status":"good/warn/bad","level":"无/轻度/中度/重度","detail":"一句分析加一句建议"},
+{"name":"肤色","status":"good/warn/bad","level":"无/轻度/中度/重度","detail":"一句分析加一句建议"},
+{"name":"出油","status":"good/warn/bad","level":"无/轻度/中度/重度","detail":"一句分析加一句建议"}
+]}`;
+      maxTokens = 900;
+    } else if (mode === "recommend") {
+      // 仅推荐项目，快速返回
+      prompt = `基于照片面部肤情，推荐 3-4 个医美/皮肤项目（不是固定模板，要根据真实肤情挖出最需要的）。仅输出 JSON：
+{"recommendations":[
+{"name":"项目名","target":"针对的具体问题（如眼周细纹中度/毛孔粗大 T 区明显）","effect":"预期改善效果，一句话","price":"价格区间如 ¥1,500-4,000"}
+]}
+target 必须写具体肤情、不能写固定套话；effect 也要具体。若未看到明显问题，推荐 1-2 个日常维养项目即可。`;
+      maxTokens = 500;
+    } else {
+      // 兼容：完整输出
+      prompt = `基于照片面部特征客观判断颜龄（16-70 岁）并给出肌肤五维评分与 5 部位问题分析。仅输出 JSON：
+{"skinAge":数字,"totalScore":0-100,"summary":"一句话俴皮风格","dimensions":[5个维度],"areas":[5个部位]}`;
+      maxTokens = 1200;
+    }
 
     const arkResponse = await fetch("https://ark.cn-beijing.volces.com/api/v3/chat/completions", {
       method: "POST",
@@ -71,7 +80,7 @@ export async function onRequestPost(context) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: "doubao-1-5-vision-pro-32k-250115",
+        model: "doubao-seed-2-0-pro-260215",
         messages: [
           {
             role: "user",
@@ -89,8 +98,8 @@ export async function onRequestPost(context) {
             ],
           },
         ],
-        temperature: 0.7,
-        max_tokens: 1000,
+        temperature: 0.3,
+        max_tokens: maxTokens,
       }),
     });
 
@@ -125,9 +134,10 @@ export async function onRequestPost(context) {
     }
 
     if (!analysis) {
+      const notFace = /人脸|面部|人像|正面|不是人|没有人|无法|看不到/.test(content);
       return new Response(JSON.stringify({
         success: false,
-        error: "分析结果解析失败",
+        error: notFace ? "图片中没有识别到人脸，请上传清晰的正面照" : "分析结果解析失败",
         raw: content,
       }), {
         status: 500,
